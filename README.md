@@ -1,51 +1,43 @@
 # DSH-Quickly-clear
 
-DeepSeek Harness 的侧边栏插件：在已归档对话的 `⋯` 菜单里加一项「删除对话」，连会话日志、投影缓存和工作区记账一起清掉。未归档的对话不会出现这一项。
+DeepSeek Harness 的侧边栏插件：在已归档对话的 `⋯` 菜单里加一项「删除对话」。点开后可以多选已归档对话，删除前检查内容与产物有没有关联到未归档对话，确认后批量永久删除，不刷新页面。未归档的对话不显示这个入口。
 
-English: a DSH (DeepSeek Harness) plugin that adds *Delete conversation* to an archived Session's `⋯` menu and removes the session log, its projection cache and its workspace booking along with it. Sessions that are not archived never see the row.
+English: a DSH (DeepSeek Harness) plugin that adds **Delete conversation** to an archived Session's `⋯` menu. It opens a multi-select manager, checks whether the selected conversations share content or artifacts with unarchived conversations, asks for confirmation when related items exist, then permanently deletes the selection and updates the interface without a page reload. Unarchived Sessions never show the menu row.
 
-## 为什么需要它
+## 功能
 
-DSH 有归档，没有删除。归档只是把对话从列表里挪走，磁盘上一份没少：
-
-```
-~/.dsh/sessions/<project>/<sessionId>/session.v4.jsonl.zstd
-~/.dsh/storages/session_projcache/sessions/<sessionId>.json
-~/.dsh/storages/workspace.json           # archivedSessionIds / sessionIds
-```
-
-Host 服务里也确实没有删除口子：`workspaceRegistry` 能归档、置顶、改名、把会话从工作区摘出来；`sessionPersistence` 只能 create / open / flush / stat / list；内存里的 `sessions` 连删都不谈。这个插件补的就是这一块。
+- **多选批量删除**：菜单入口会打开已归档对话列表，可逐条勾选或全选。
+- **删除前检查**：每次选择变化都会调用 `/inspect`，检查三类关联：
+  - 共享附件（日志中的 `sha256:` 附件引用）；
+  - 共享产物或文件（`write` / `edit` / `apply_patch` 等文件工具写入的路径，被其他对话读取或使用）；
+  - 对话谱系（父对话、fork 或会一并删除的子对话）。
+- **关联警告与确认**：发现关联时，确认页会逐条列出哪些未归档或其他归档对话还在使用这些内容；用户确认「仍然删除」后，服务端会重新检查，再执行删除。
+- **删后即时更新**：使用 `ctx.sessions.refresh()` 和 DSH 的 workspace 流更新列表，不再调用 `window.location.reload()`。
+- **残留文件清理**：
+  - 会话记录、日志、归档/置顶/工作区登记、子对话由 DSH 的 `workspaceRegistry.deleteSession()` 删除；
+  - 投影缓存行和旧的 `session_projcache/sessions/<id>.json` 由插件补删；
+  - 只被已删对话引用的附件对象、文件对象和文件别名会被删掉；仍被任何剩余对话引用的附件保留；
+  - 只有剩余会话完全没有附件引用时，才清理可再生的 `cache/attachments/request-images` 派生缓存；
+  - 工作区磁盘上的工作文件永不删除。
 
 ## 装上
 
-要求：DSH 桌面版或 `dsh web`（走 profile 机制），Node >= 20。
+要求：DSH 0.4 系列（验证环境为 0.4.0-rc.2），Node >= 20。
 
-把仓库放到任意目录，然后二选一。
-
-### 首选：插件管理器
-
-```
-plugin_manager install_bundle target=<克隆目录>
-```
-
-`install_bundle` 会给 profile 加依赖并挂上 bundle。如果你的 profile 里已经有需要本地编译的依赖（比如带 `cpu-features` 的包），pnpm 那步会卡在 install script 批准上，那就走下面的手工登记。
-
-### 手工登记（本地 link）
-
-跟 `@yg/dsh-session-mover` 之类的本地插件一个形态：
+### 本地 link（开发）
 
 ```powershell
-$src = '<克隆目录>'
+$src = 'D:\DSH\DSH-Quickly-clear'
 $profile = Join-Path $env:USERPROFILE '.dsh\profiles\desktop'
 New-Item -ItemType Junction -Path (Join-Path $profile 'node_modules\DSH-Quickly-clear') -Target $src
 ```
 
-然后编辑 `$profile\package.json` 两处（路径用正斜杠）：
+在 `$profile\package.json` 里登记依赖和 bundle：
 
 ```jsonc
 {
   "dependencies": {
-    "DSH-Quickly-clear": "link:<克隆目录>"
+    "DSH-Quickly-clear": "link:D:/DSH/DSH-Quickly-clear"
   },
   "dsh": {
     "profile": {
@@ -58,51 +50,33 @@ New-Item -ItemType Junction -Path (Join-Path $profile 'node_modules\DSH-Quickly-
 }
 ```
 
-改动 `index.js` 需要重启 DSH Host；只改 `client.js` 走 HMR。
+改动 `index.js` 需要重启 DSH Host；只改 `client.js` 走 HMR。卸载时从 `bundles` 和依赖里删掉，再删掉 Junction 和 `~/.dsh/DSH-Quickly-clear.log`。
 
-### 卸载
+### 插件管理器
 
-从 `bundles` 里删掉那一行、删掉依赖项、删掉 Junction，再删掉 `~/.dsh/DSH-Quickly-clear.log`。
+```
+plugin_manager install_bundle target=<克隆目录>
+```
 
 ## 用法
 
 1. 归档一个对话（`⋯` → 归档对话）。
 2. 再打开它的 `⋯` 菜单，最后多出一行「删除对话」。
-3. 点它，确认卡片里会写出会话标题和后果，再点「永久删除」。
-
-删除成功后页面会自己刷新一次。侧边栏的会话目录是客户端快照，Host 删文件碰不到它，不重挂那一行会赖着不走。
-
-## 它删什么
-
-`POST /DSH-Quickly-clear/api/delete`，按顺序：
-
-1. 所有 workspace 记录的 `sessionIds` 摘掉这个 sessionId（`workspace.mutate`，写盘）
-2. `unarchiveSession` + `unpinSession`
-3. registry 的 `headers` / `sessionPaths` / `missingSessionPaths` / `invalidSessionPaths` 四个缓存清掉——不清的话下一次快照会从 cwd 索引把它重新推导回工作区
-4. `sessions/<project>/<encodeSegment(sessionId)>/` 整目录删除，project 目录空了顺手收掉
-5. `storages/session_projcache/sessions/<sessionId>.json`
-6. 再清一次 registry 缓存（清扫期间重建的投影可能又读过 header）
-
-先清记账再删文件是有意的：文件删不掉（Windows 上句柄没放）时会话仍然能解析、仍然显示在侧边栏里，不会留下一个指向空处的行。
-
-正在运行的会话会被拒（`session-live`）。归档本身会停掉会话，正常路径撞不上。
-
-## 它不删什么
-
-- `attachments/v1/objects/`：内容寻址，多个会话共用同一份字节，没法按会话归属。
-- `storages/cost-meter/ledger.json`：按会话记账的共享文件，动它的风险大于收益；删掉会话后那笔花费仍留在历史账单里。
-- `sessionQuery` 的 SQLite 全文索引：服务没有删除方法，搜索里可能还留着陈旧命中。
+3. 对话框列出所有已归档对话，当前点击的那条默认勾选。勾选任意多条后，列表会显示已选数量和关联标记。
+4. 点「下一步：确认删除」。确认页列出即将删除的对话；如果存在关联，会用警告框逐条列出关联对象，并把按钮改成「仍然删除所选对话」。
+5. 删除完成后列表原地更新。有剩余对话时对话框留在列表中，全部删完自动关闭。
 
 ## 端点
 
-给二次开发用的两个口子，都要过 `ctx.connection.requestRejection`（同源 / 可信连接校验）：
+三个端点都经过 `ctx.connection.requestRejection` 同源/可信连接校验：
 
 | 方法 | 路径 | body | 作用 |
 | --- | --- | --- | --- |
-| POST | `/DSH-Quickly-clear/api/delete` | `{"sessionId":"..."}` | 执行清扫，返回删掉的路径与记账 |
-| POST | `/DSH-Quickly-clear/api/inspect` | `{"sessionId":"..."}` | 只读：列出命中的日志目录、缓存文件、是否在运行 |
+| GET / POST | `/DSH-Quickly-clear/api/list` | 无 | 列出 `workspaceRegistry.archivedSessionIds` 中的归档对话及其标题、时间和统计 |
+| POST | `/DSH-Quickly-clear/api/inspect` | `{"sessionIds":["..."]}` | 只读检查；返回选中对话的摘要、关联列表和级联删除的子对话 |
+| POST | `/DSH-Quickly-clear/api/delete` | `{"sessionIds":["..."],"acknowledgeRelations":true}` | 删除已归档对话并清理残留；有未确认的关联时返回 `relations-detected`，不执行删除 |
 
-调用记录写在 `~/.dsh/DSH-Quickly-clear.log`。
+调用记录写入 `~/.dsh/DSH-Quickly-clear.log`。
 
 ## 验证
 
@@ -110,17 +84,24 @@ New-Item -ItemType Junction -Path (Join-Path $profile 'node_modules\DSH-Quickly-
 node verify.js
 ```
 
-19 项自检，分两层，全在临时目录里跑，不连 Host、不碰真实数据：
+10 项自检，全部在临时目录里跑，不连 Host、不碰真实数据：
 
-- 纯函数：`encodeSegment` 对普通 uuid / IM 形态 id（`:` → `~003A`）/ `~` / `.` / `..`；`findSessionFolders` 命中与未命中；`projectionCacheFiles` 只认本会话的文件。
-- 清扫流程（桩服务替 `sessions` / `workspaceRegistry` / `sessionPersistence`）：记账摘 id、归档与置顶标记清除、日志目录与投影缓存被删、空 project 收掉、registry 四个缓存清空、运行中的会话被拒且文件不动、只有记账没有日志也能收尾。
+- `encodeSegment` 和 `normalizePath`；
+- 从事件流提取附件引用、文件工具产物与读取路径；
+- 归档列表读取标题、元数据并只返回归档对话；
+- 关联检查报告共享产物、共享附件和级联子对话；
+- 有关系时未确认会拒绝删除，未归档对话会被拒绝；
+- 批量删除只清理独占附件、投影缓存和会话目录，保留共享附件与其他附件存在时的图片请求缓存；
+- 根对话级联删除时清理子对话缓存；
+- 批量中部分失败时删除成功的条目并报告失败项。
 
 ## 实现备忘
 
-- 菜单行注册进 `sidebar.workspaces.session.menu.item`，cell id `quickly-clear`，`order: 500`（出厂行是 pin 100 / rename 200 / fork 300 / archive 400 / session-id 450）。可见性读 `useWorkspaces(...).archivedSessionIds`，未归档的会话直接不渲染。
-- 确认框注册进 `shell.overlay`，cell id `quickly-clear-dialog`，`order: 940`。Esc、点背景、取消都能退；删除中两个按钮都禁用。
-- 不 `require` 任何 Harness Client 包（`@deepseek-ai/dsh-client-ui-primitives` 之类），控件、图标、hover 样式自己写，颜色只吃 `--dsw-alias-*` token 并带硬编码回退值。
-- 会话目录名的编码跟 JSONL store 保持一致，见 `encodeSegment`：`~` 与非 `[A-Za-z0-9._-]` 转 `~XXXX`，`.` 与 `..` 特判。
+- 菜单行注册进 `sidebar.workspaces.session.menu.item`，cell id `quickly-clear`，`order: 500`；可见性读 `useWorkspaces(...).archivedSessionIds`，未归档的会话不渲染。
+- 对话框注册进 `shell.overlay`，cell id `quickly-clear-dialog`，`order: 940`，支持 Esc、点背景、取消；删除中禁用关闭。
+- 客户端注入 `slots`、`workspaces`、`sessions`、`locale`，不 `require` 任何 Harness Client 包；颜色只使用 `--dsw-alias-*` token 并带回退值。
+- 会话日志通过 `sessionPersistence.open(id, 'read')` 读取，附件引用从事件 JSON 的 `sha256:<64hex>` 扫描；文件产物从 `tool/call` 的 `arguments` 解析，相对路径按会话 `cwd` 解析。
+- 删除使用 DSH 当前版本的 `workspaceRegistry.deleteSession(sessionId)`，它负责停止/释放会话、删记录、日志、归档/置顶/工作区引用和 subagent 后代。
 
 ## License
 

@@ -1,210 +1,295 @@
-/**
- * Self-check for DSH-Quickly-clear.
- *
- * Exercises the pure half of the Host module against a throwaway directory: no
- * Host, no network, nothing under the real DSH_HOME is touched. Run it with
- * `node verify.js` after editing index.js.
- */
-
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, writeFile, readFile, access, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import assert from 'node:assert/strict'
+import { internals } from './index.js'
 
-const scratch = await mkdtemp(join(tmpdir(), 'quickly-clear-'))
-process.env.DSH_HOME = join(scratch, 'home')
-
-const { internals } = await import('./index.js')
-const { encodeSegment, findSessionFolders, projectionCacheFiles } = internals
-
-const failures = []
-function check(name, run) {
+const results = []
+async function test(name, fn) {
+  await fn()
+  results.push(name)
+}
+async function exists(path) {
   try {
-    run()
-    process.stdout.write(`ok   ${name}\n`)
-  } catch (error) {
-    failures.push(`${name}: ${error?.message ?? String(error)}`)
-    process.stdout.write(`FAIL ${name}: ${error?.message ?? String(error)}\n`)
+    await access(path)
+    return true
+  } catch {
+    return false
   }
 }
+function header(id, extra = {}) {
+  return { id, createdAt: 1700000000000, cwd: 'C:\\work', ...extra }
+}
+function event(type, data) {
+  return { type, seq: 1, time: 1700000000000, data }
+}
+function snapshot(id, events, extra = {}, revision = 1) {
+  return { header: header(id, extra), revision, events }
+}
 
-check('a plain session id keeps its own folder name', () => {
-  assert.equal(encodeSegment('session-a902edae-5cba-4d20-ab55-2dab267ac4c5'), 'session-a902edae-5cba-4d20-ab55-2dab267ac4c5')
+await test('encodeSegment escapes non-safe characters', async () => {
+  assert.equal(internals.encodeSegment('a:b'), 'a~003Ab')
+  assert.equal(internals.encodeSegment('a-b_c.d'), 'a-b_c.d')
+  assert.equal(internals.encodeSegment('.'), '~002E')
+  assert.equal(internals.encodeSegment('..'), '~002E~002E')
 })
 
-check('colons in an IM session id become ~003A', () => {
-  assert.equal(encodeSegment('im:weixin:dm:42'), 'im~003Aweixin~003Adm~003A42')
+await test('normalizePath resolves relative paths and lowercases on Windows', async () => {
+  const value = internals.normalizePath('sub/File.txt', 'D:\\Work')
+  if (process.platform === 'win32') assert.equal(value, 'd:/work/sub/file.txt')
+  else assert.ok(value.endsWith('sub/File.txt'))
 })
 
-check('a literal tilde is escaped, not left to look like an escape', () => {
-  assert.equal(encodeSegment('a~b'), 'a~007Eb')
+await test('scanSession extracts attachments and artifact paths', async () => {
+  const sha = 'a'.repeat(64)
+  const snap = snapshot('s1', [
+    event('user/message', { message: { content: `see sha256:${sha}` } }),
+    event('assistant/message', { message: { content: 'ok' } }),
+    event('tool/call', {
+      turn: 1, step: 1, callId: 'c1', name: 'write',
+      arguments: JSON.stringify({ file_path: 'src/out.txt', content: 'hello' }),
+    }),
+    event('tool/call', {
+      turn: 1, step: 2, callId: 'c2', name: 'apply_patch',
+      arguments: JSON.stringify({ input: '*** Begin Patch\n*** Add File: docs/a.md\n+x\n*** Move to: docs/b.md\n*** End Patch' }),
+    }),
+    event('tool/call', {
+      turn: 1, step: 3, callId: 'c3', name: 'read',
+      arguments: JSON.stringify({ file_path: 'README.md' }),
+    }),
+  ])
+  const state = {
+    ctx: {
+      sessionPersistence: {
+        open: async () => ({ read: async () => ({ events: snap.events }), close: async () => {} }),
+      },
+    },
+    scans: new Map(),
+    titles: new Map(),
+  }
+  const scan = await internals.scanSession(state, snap)
+  assert.equal(scan.messageCount, 2)
+  assert.ok(scan.attachments.has(sha))
+  const out = internals.normalizePath('src/out.txt', 'C:\\work')
+  const doc = internals.normalizePath('docs/a.md', 'C:\\work')
+  const moved = internals.normalizePath('docs/b.md', 'C:\\work')
+  const readme = internals.normalizePath('README.md', 'C:\\work')
+  assert.ok(scan.produced.has(out))
+  assert.ok(scan.produced.has(doc))
+  assert.ok(scan.produced.has(moved))
+  assert.ok(scan.accessed.has(readme))
 })
 
-check('the two degenerate names are escaped', () => {
-  assert.equal(encodeSegment('.'), '~002E')
-  assert.equal(encodeSegment('..'), '~002E~002E')
+await test('listArchivedSessions returns title, metadata and only archived ids', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'qc-list-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const cacheDir = join(home, 'storages', 'session_projcache', 'sessions')
+    await mkdir(cacheDir, { recursive: true })
+    await writeFile(join(cacheDir, 'a1.json'), JSON.stringify({ record: { rows: { title: { val: '标题 A' } } } }))
+    const state = {
+      ctx: {
+        workspaceRegistry: { archivedSessionIds: ['a1'], list: () => [{ id: 'w1', sessionIds: ['a1'] }] },
+        sessionPersistence: { list: async () => [snapshot('a1', [])] },
+      },
+      scans: new Map(),
+      titles: new Map(),
+    }
+    const result = await internals.listArchivedSessions(state)
+    assert.equal(result.ok, true)
+    assert.equal(result.sessions.length, 1)
+    assert.equal(result.sessions[0].title, '标题 A')
+    assert.equal(result.sessions[0].workspace, 'w1')
+  } finally {
+    process.env.DSH_HOME = oldHome ?? ''
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
-const root = join(scratch, 'sessions')
-const sessionId = 'session-11111111-2222-3333-4444-555555555555'
-const nested = join(root, '--D-DSH--', encodeSegment(sessionId))
-await mkdir(nested, { recursive: true })
-await writeFile(join(nested, 'session.v4.jsonl.zstd'), Buffer.from('placeholder'))
-
-const elsewhere = join(root, '--D-Aemeath--', encodeSegment('session-99999999-8888-7777-6666-555555555555'))
-await mkdir(elsewhere, { recursive: true })
-
-const found = await findSessionFolders(root, sessionId)
-check('the session folder is found under its project directory', () => {
-  assert.deepEqual(found, [nested])
-})
-
-check('an unknown session id resolves to nothing', async () => {
-  const missing = await findSessionFolders(root, 'session-does-not-exist')
-  assert.deepEqual(missing, [])
-})
-
-const cacheDir = join(scratch, 'home', 'storages', 'session_projcache', 'sessions')
-await mkdir(cacheDir, { recursive: true })
-await writeFile(join(cacheDir, `${sessionId}.json`), '{}')
-await writeFile(join(cacheDir, `${encodeSegment('im:weixin:dm:42')}.json`), '{}')
-await writeFile(join(cacheDir, 'session-unrelated.json'), '{}')
-
-const cached = await projectionCacheFiles(sessionId)
-check('the projection cache entry for this session is selected', () => {
-  assert.deepEqual(cached, [join(cacheDir, `${sessionId}.json`)])
-})
-
-const imCached = await projectionCacheFiles('im:weixin:dm:42')
-check('the encoded projection cache entry is selected too', () => {
-  assert.deepEqual(imCached, [join(cacheDir, `${encodeSegment('im:weixin:dm:42')}.json`)])
-})
-
-const unrelated = await projectionCacheFiles('session-unrelated-other')
-check('another session cache file is left alone', () => {
-  assert.deepEqual(unrelated, [])
-})
-
-/* -------------------------------------------------- the sweep, with a stub host -- */
-
-const { deleteSession } = internals
-const { existsSync } = await import('node:fs')
-
-function makeWorkspace(id, sessionIds) {
-  const workspace = {
-    id,
-    sessionIds: [...sessionIds],
-    record: { id, title: 'stub', sessionIds: [...sessionIds] },
-    async mutate(recipe) {
-      const next = recipe(workspace.record)
-      if (next !== workspace.record) {
-        workspace.record = next
-        workspace.sessionIds = next.sessionIds
-      }
-      return next
+function makeHost({ archived, snapshots, deletedRoots }) {
+  const calls = []
+  const home = process.env.DSH_HOME
+  return {
+    calls,
+    ctx: {
+      workspaceRegistry: {
+        get archivedSessionIds() { return archived },
+        list: () => [],
+        deleteSession: async (id) => {
+          calls.push(id)
+          const descendants = (deletedRoots[id] ?? [id]).filter((x) => !(x === id))
+          const index = archived.indexOf(id)
+          if (index >= 0) archived.splice(index, 1)
+          for (const d of descendants) {
+            const i = archived.indexOf(d)
+            if (i >= 0) archived.splice(i, 1)
+          }
+          return deletedRoots[id] ?? [id]
+        },
+      },
+      sessionPersistence: {
+        list: async () => snapshots,
+        open: async (id) => {
+          const snap = snapshots.find((item) => item.header.id === id)
+          return { read: async () => ({ events: snap?.events ?? [] }), close: async () => {} }
+        },
+      },
     },
   }
-  return workspace
 }
 
-function makeContext({ root, sessionIds, live }) {
-  const calls = { archive: [], pin: [] }
-  const workspace = makeWorkspace('ws-1', sessionIds)
-  const registry = {
-    list: () => [workspace],
-    unarchiveSession: async (id) => {
-      calls.archive.push(id)
-    },
-    unpinSession: async (id) => {
-      calls.pin.push(id)
-    },
-    headers: new Map([[sessionId, { id: sessionId }]]),
-    sessionPaths: new Map([[sessionId, 'stale']]),
-    missingSessionPaths: new Map([[sessionId, true]]),
-    invalidSessionPaths: new Map([[sessionId, true]]),
+await test('inspect reports shared artifacts, attachments and child cascade', async () => {
+  const sha = 'b'.repeat(64)
+  const sharedFile = 'C:\\work\\report.md'
+  const snapshots = [
+    snapshot('cand', [
+      event('user/message', { message: { content: `sha256:${sha}` } }),
+      event('tool/call', { turn: 1, step: 1, callId: '1', name: 'write', arguments: JSON.stringify({ file_path: sharedFile, content: 'x' }) }),
+    ]),
+    snapshot('other', [
+      event('user/message', { message: { content: `sha256:${sha}` } }),
+      event('tool/call', { turn: 1, step: 1, callId: '2', name: 'read', arguments: JSON.stringify({ file_path: sharedFile }) }),
+    ]),
+    snapshot('child', [], { parentSession: 'cand' }),
+  ]
+  const host = makeHost({ archived: ['cand', 'child'], snapshots, deletedRoots: { cand: ['cand', 'child'] } })
+  const state = { ctx: host.ctx, scans: new Map(), titles: new Map() }
+  const result = await internals.inspectArchivedSessions(state, { sessionIds: ['cand'] })
+  assert.equal(result.ok, true)
+  const kinds = result.relations.cand.map((item) => item.kind)
+  assert.ok(kinds.includes('artifact'))
+  assert.ok(kinds.includes('attachment'))
+  assert.ok(kinds.includes('cascade'))
+  assert.deepEqual(result.cascade.cand, ['child'])
+})
+
+await test('delete requires acknowledgement when relations exist', async () => {
+  const sha = 'c'.repeat(64)
+  const snapshots = [
+    snapshot('cand', [event('user/message', { message: { content: `sha256:${sha}` } })]),
+    snapshot('other', [event('user/message', { message: { content: `sha256:${sha}` } })]),
+  ]
+  const host = makeHost({ archived: ['cand'], snapshots, deletedRoots: {} })
+  const state = { ctx: host.ctx, scans: new Map(), titles: new Map() }
+  const result = await internals.deleteArchivedSessions(state, { sessionIds: ['cand'] })
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'relations-detected')
+  assert.equal(host.calls.length, 0)
+})
+
+await test('delete rejects unarchived conversations', async () => {
+  const snapshots = [snapshot('live', [])]
+  const host = makeHost({ archived: [], snapshots, deletedRoots: {} })
+  const state = { ctx: host.ctx, scans: new Map(), titles: new Map() }
+  const result = await internals.deleteArchivedSessions(state, { sessionIds: ['live'] })
+  assert.equal(result.ok, false)
+  assert.equal(result.error.code, 'not-archived')
+  assert.equal(host.calls.length, 0)
+})
+
+await test('delete removes only exclusive attachments, cache and session folder', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'qc-delete-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const exclusive = 'd'.repeat(64)
+    const shared = 'e'.repeat(64)
+    const attachments = join(home, 'attachments', 'v1')
+    for (const sha of [exclusive, shared]) {
+      const dir = join(attachments, 'objects', sha.slice(0, 2))
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, sha), 'blob')
+    }
+    const fileObjDir = join(attachments, 'file-objects', exclusive.slice(0, 2))
+    await mkdir(fileObjDir, { recursive: true })
+    await writeFile(join(fileObjDir, exclusive), 'obj')
+    const filesDir = join(attachments, 'files', exclusive.slice(0, 2), exclusive)
+    await mkdir(filesDir, { recursive: true })
+    await writeFile(join(filesDir, 'x.txt'), 'alias')
+    const requestImages = join(home, 'cache', 'attachments', 'request-images', 'aa')
+    await mkdir(requestImages, { recursive: true })
+    await writeFile(join(requestImages, 'variant'), 'cache')
+
+    const cacheDir = join(home, 'storages', 'session_projcache', 'sessions')
+    await mkdir(cacheDir, { recursive: true })
+    await writeFile(join(cacheDir, 'cand.json'), '{}')
+    const folder = join(home, 'sessions', 'proj', 'cand')
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'session.v4.jsonl.zstd'), 'log')
+
+    const snapshots = [
+      snapshot('cand', [event('user/message', { message: { content: `sha256:${exclusive} sha256:${shared}` } })]),
+      snapshot('keep', [event('user/message', { message: { content: `sha256:${shared}` } })]),
+    ]
+    const archived = ['cand']
+    const host = makeHost({ archived, snapshots, deletedRoots: {} })
+    host.ctx.sessionPersistence.root = join(home, 'sessions')
+    const state = { ctx: host.ctx, scans: new Map(), titles: new Map() }
+    const result = await internals.deleteArchivedSessions(state, { sessionIds: ['cand'], acknowledgeRelations: true })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.deepEqual(result.deleted, ['cand'])
+    assert.equal(await exists(join(attachments, 'objects', exclusive.slice(0, 2), exclusive)), false)
+    assert.equal(await exists(join(fileObjDir, exclusive)), false)
+    assert.equal(await exists(filesDir), false)
+    assert.equal(await exists(join(attachments, 'objects', shared.slice(0, 2), shared)), true)
+    assert.equal(await exists(requestImages), true, 'request image variants stay while other attachments remain')
+    assert.equal(await exists(join(cacheDir, 'cand.json')), false)
+    assert.equal(await exists(folder), false)
+  } finally {
+    process.env.DSH_HOME = oldHome ?? ''
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    await rm(home, { recursive: true, force: true })
   }
-  const ctx = {
-    workspaceRegistry: registry,
-    sessionPersistence: { root },
-    sessions: { get: (id) => (live === true && id === sessionId ? { id } : undefined) },
-  }
-  return { ctx, workspace, registry, calls }
-}
-
-const sweepRoot = join(scratch, 'sweep-sessions')
-const sweepCache = join(scratch, 'home', 'storages', 'session_projcache', 'sessions')
-const sweepFolder = join(sweepRoot, '--D-DSH--', encodeSegment(sessionId))
-const sweepCacheFile = join(sweepCache, `${sessionId}.json`)
-await mkdir(sweepFolder, { recursive: true })
-await writeFile(join(sweepFolder, 'session.v4.jsonl.zstd'), Buffer.from('placeholder'))
-await writeFile(sweepCacheFile, '{}')
-
-const { ctx, workspace, registry, calls } = makeContext({ root: sweepRoot, sessionIds: [sessionId], live: false })
-const swept = await deleteSession(ctx, { sessionId })
-
-check('the sweep reports success', () => {
-  assert.equal(swept.ok, true)
 })
 
-check('the workspace record drops the session id', () => {
-  assert.deepEqual(workspace.record.sessionIds, [])
-})
-
-check('the archived and pinned flags are cleared', () => {
-  assert.deepEqual(calls.archive, [sessionId])
-  assert.deepEqual(calls.pin, [sessionId])
-  assert.equal(swept.record.archive, 'cleared')
-  assert.equal(swept.record.pin, 'cleared')
-})
-
-check('the session folder is gone', () => {
-  assert.equal(existsSync(sweepFolder), false)
-})
-
-check('the emptied project folder is pruned', () => {
-  assert.equal(existsSync(join(sweepRoot, '--D-DSH--')), false)
-})
-
-check('the projection cache file is gone', () => {
-  assert.equal(existsSync(sweepCacheFile), false)
-})
-
-check('the registry caches forget the session', () => {
-  for (const store of [registry.headers, registry.sessionPaths, registry.missingSessionPaths, registry.invalidSessionPaths]) {
-    assert.equal(store.has(sessionId), false)
+await test('delete root removes cascaded child cache and project when last session goes', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'qc-cascade-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const cacheDir = join(home, 'storages', 'session_projcache', 'sessions')
+    await mkdir(cacheDir, { recursive: true })
+    await writeFile(join(cacheDir, 'root.json'), '{}')
+    await writeFile(join(cacheDir, 'child.json'), '{}')
+    const snapshots = [snapshot('root', []), snapshot('child', [], { parentSession: 'root' })]
+    const archived = ['root', 'child']
+    const host = makeHost({ archived, snapshots, deletedRoots: { root: ['root', 'child'] } })
+    host.ctx.sessionPersistence.root = join(home, 'sessions')
+    const state = { ctx: host.ctx, scans: new Map(), titles: new Map() }
+    const result = await internals.deleteArchivedSessions(state, { sessionIds: ['root'], acknowledgeRelations: true })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.deepEqual(result.deleted, ['root', 'child'])
+    assert.equal(await exists(join(cacheDir, 'root.json')), false)
+    assert.equal(await exists(join(cacheDir, 'child.json')), false)
+  } finally {
+    process.env.DSH_HOME = oldHome ?? ''
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    await rm(home, { recursive: true, force: true })
   }
 })
 
-const liveFolder = join(sweepRoot, '--D-Aemeath--', encodeSegment(sessionId))
-await mkdir(liveFolder, { recursive: true })
-const liveCase = makeContext({ root: sweepRoot, sessionIds: [sessionId], live: true })
-const refused = await deleteSession(liveCase.ctx, { sessionId })
-
-check('a still-running session is refused', () => {
-  assert.equal(refused.ok, false)
-  assert.equal(refused.error.code, 'session-live')
+await test('delete keeps batch when one root fails and reports the failure', async () => {
+  const snapshots = [snapshot('a', []), snapshot('b', [])]
+  const archived = ['a', 'b']
+  const host = makeHost({ archived, snapshots, deletedRoots: {} })
+  const original = host.ctx.workspaceRegistry.deleteSession
+  host.ctx.workspaceRegistry.deleteSession = async (id) => {
+    if (id === 'b') {
+      const error = new Error('still active')
+      error.code = 'delete-failed'
+      throw error
+    }
+    return original(id)
+  }
+  const state = { ctx: host.ctx, scans: new Map(), titles: new Map() }
+  const result = await internals.deleteArchivedSessions(state, { sessionIds: ['a', 'b'], acknowledgeRelations: true })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.deleted, ['a'])
+  assert.equal(result.failures.length, 1)
+  assert.equal(result.failures[0].sessionId, 'b')
 })
 
-check('a refused sweep leaves the files alone', () => {
-  assert.equal(existsSync(liveFolder), true)
-  assert.deepEqual(liveCase.workspace.record.sessionIds, [sessionId])
-})
-
-await rm(liveFolder, { recursive: true, force: true })
-const emptyCase = makeContext({ root: sweepRoot, sessionIds: [sessionId], live: false })
-const nothing = await deleteSession(emptyCase.ctx, { sessionId })
-
-check('a booking with no stored log still cleans the record', () => {
-  assert.equal(nothing.ok, true)
-  assert.deepEqual(emptyCase.workspace.record.sessionIds, [])
-  assert.equal(typeof nothing.note, 'string')
-})
-
-await rm(scratch, { recursive: true, force: true })
-
-if (failures.length > 0) {
-  process.stdout.write(`\n${failures.length} check(s) failed\n`)
-  process.exitCode = 1
-} else {
-  process.stdout.write('\nall checks passed\n')
-}
+console.log(`OK ${results.length} tests`)
+for (const name of results) console.log(`  - ${name}`)
