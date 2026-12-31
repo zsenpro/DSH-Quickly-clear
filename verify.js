@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, readFile, access, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { internals } from './index.js'
+import vm from 'node:vm'
+import { apply, inject, internals } from './index.js'
 
 const results = []
 async function test(name, fn) {
@@ -289,6 +290,188 @@ await test('delete keeps batch when one root fails and reports the failure', asy
   assert.deepEqual(result.deleted, ['a'])
   assert.equal(result.failures.length, 1)
   assert.equal(result.failures[0].sessionId, 'b')
+})
+
+function makeRequest(method, url, body) {
+  const chunks = body === undefined ? [] : [Buffer.from(body)]
+  return {
+    method,
+    url,
+    async *[Symbol.asyncIterator]() {
+      for (const chunk of chunks) yield chunk
+    },
+  }
+}
+
+function makeResponse() {
+  return {
+    statusCode: 0,
+    headersSent: false,
+    writableEnded: false,
+    headers: {},
+    body: '',
+    setHeader(name, value) {
+      this.headers[String(name).toLowerCase()] = value
+    },
+    end(chunk) {
+      if (chunk !== undefined) this.body += String(chunk)
+      this.writableEnded = true
+      this.headersSent = true
+    },
+  }
+}
+
+async function loadClientPlugin() {
+  let definition
+  const source = await readFile(new URL('./client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(source, {
+    window: {
+      __ModuleLoader__: {
+        load(entry) {
+          definition = entry
+        },
+      },
+    },
+  })
+  return definition.factory((name) => {
+    if (name === 'react') return { createElement() {} }
+    throw new Error(`unexpected client require: ${name}`)
+  })
+}
+
+await test('host route works without removed connection API and returns JSON errors', async () => {
+  assert.equal(inject.includes('connection'), false)
+  assert.ok(inject.includes('webServer'))
+  const home = await mkdtemp(join(tmpdir(), 'qc-route-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    let route
+    apply({
+      effect(fn) {
+        fn()
+      },
+      webServer: {
+        register(definition) {
+          route = definition
+          return () => {}
+        },
+      },
+      workspaceRegistry: { archivedSessionIds: [], list: () => [] },
+      sessionPersistence: { list: async () => [] },
+      sessions: {},
+    })
+    assert.equal(route.kind, 'prefix')
+    assert.equal(route.path, '/DSH-Quickly-clear/api')
+
+    const ok = makeResponse()
+    await route.handler(makeRequest('GET', '/DSH-Quickly-clear/api/list'), ok)
+    assert.equal(ok.statusCode, 200)
+    assert.equal(ok.headers['content-type'], 'application/json; charset=utf-8')
+    assert.equal(ok.headers['cache-control'], 'no-store')
+    assert.deepEqual(JSON.parse(ok.body), { ok: true, sessions: [] })
+
+    const missing = makeResponse()
+    await route.handler(makeRequest('GET', '/DSH-Quickly-clear/api/nope'), missing)
+    assert.equal(missing.statusCode, 404)
+    assert.equal(JSON.parse(missing.body).error.code, 'unknown-method')
+
+    const badJson = makeResponse()
+    await route.handler(makeRequest('POST', '/DSH-Quickly-clear/api/delete', 'not-json'), badJson)
+    assert.equal(badJson.statusCode, 200)
+    assert.equal(JSON.parse(badJson.body).error.code, 'bad-request')
+
+    const unexpected = makeResponse()
+    await route.handler(makeRequest('GET', 'http://['), unexpected)
+    assert.equal(unexpected.statusCode, 200)
+    assert.equal(JSON.parse(unexpected.body).ok, false)
+    assert.equal(JSON.parse(unexpected.body).error.code, 'ERR_INVALID_URL')
+  } finally {
+    process.env.DSH_HOME = oldHome ?? ''
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+await test('client parses API responses without throwing on empty or non-JSON bodies', async () => {
+  const plugin = await loadClientPlugin()
+  const readApiPayload = plugin.internals.readApiPayload
+  const response = (props) => ({
+    status: 200,
+    statusText: 'OK',
+    ok: true,
+    text: async () => '',
+    ...props,
+  })
+
+  const valid = await readApiPayload(response({ text: async () => '{"ok":true,"sessions":[]}' }))
+  assert.equal(valid.ok, true)
+  assert.ok(Array.isArray(valid.sessions))
+  assert.equal(valid.sessions.length, 0)
+
+  const empty = await readApiPayload(response({ status: 400, statusText: 'Bad Request', ok: false }))
+  assert.equal(empty.ok, false)
+  assert.equal(empty.error.code, 'empty-response')
+  assert.equal(empty.error.message, 'HTTP 400 Bad Request')
+
+  const html = await readApiPayload(response({
+    status: 502,
+    statusText: 'Bad Gateway',
+    ok: false,
+    text: async () => '<html><body>bad gateway</body></html>',
+  }))
+  assert.equal(html.ok, false)
+  assert.equal(html.error.code, 'invalid-response')
+  assert.match(html.error.message, /HTTP 502 Bad Gateway/)
+  assert.match(html.error.message, /<html>/)
+
+  const primitive = await readApiPayload(response({ text: async () => 'null' }))
+  assert.equal(primitive.error.code, 'invalid-response')
+
+  const unreadable = await readApiPayload(response({
+    text: async () => {
+      throw new Error('stream failed')
+    },
+  }))
+  assert.equal(unreadable.error.code, 'unreadable-response')
+  assert.equal(unreadable.error.message, 'stream failed')
+})
+
+await test('client formats conflict warnings and removes duplicate lines', async () => {
+  const plugin = await loadClientPlugin()
+  const labels = {
+    untitled: 'Untitled',
+    relationLineage: (title, detail, archived) => `${title}|lineage|${detail}|${archived}`,
+    relationAttachment: (title, sha, archived) => `${title}|attachment|${sha.slice(0, 12)}|${archived}`,
+    relationArtifact: (title, path, archived) => `${title}|artifact|${path}|${archived}`,
+    relationCascade: (title, archived) => `${title}|cascade|${archived}`,
+    relationScanError: (detail) => `scan|${detail}`,
+  }
+  const rows = plugin.internals.relationRows({
+    relations: {
+      s1: [
+        { kind: 'lineage', otherTitle: '', otherSessionId: 'p', detail: 'child', archived: false },
+        { kind: 'attachment', otherTitle: 'Keep', otherSessionId: 'k', attachment: 'a'.repeat(64), archived: true },
+        { kind: 'artifact', otherTitle: 'Keep', otherSessionId: 'k', path: 'docs/a.md', archived: false },
+        { kind: 'cascade', otherTitle: 'Child', otherSessionId: 'c', archived: true },
+        { kind: 'scan-error', detail: 'unreadable log' },
+      ],
+      s2: [
+        { kind: 'artifact', otherTitle: 'Keep', otherSessionId: 'k', path: 'docs/a.md', archived: false },
+      ],
+    },
+  }, labels)
+  assert.equal(rows.length, 5)
+  assert.equal(rows[0].text, 'Untitled|lineage|child|false')
+  assert.equal(rows[1].text, `Keep|attachment|${'a'.repeat(12)}|true`)
+  assert.equal(rows[2].text, 'Keep|artifact|docs/a.md|false')
+  assert.equal(rows[3].text, 'Child|cascade|true')
+  assert.equal(rows[4].text, 'scan|unreadable log')
+})
+
+await test('package version matches the confirmed UI revision', async () => {
+  const manifest = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.version, '1.1.2')
 })
 
 console.log(`OK ${results.length} tests`)

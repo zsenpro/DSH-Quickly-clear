@@ -30,17 +30,15 @@ function dshHome() {
   return typeof configured === 'string' && configured !== '' ? configured : join(homedir(), '.dsh')
 }
 
-const TRACE_PATH = join(dshHome(), 'DSH-Quickly-clear.log')
-
 async function appendTrace(line) {
   try {
-    await appendFile(TRACE_PATH, `${new Date().toISOString()} ${line}\n`)
+    await appendFile(join(dshHome(), 'DSH-Quickly-clear.log'), `${new Date().toISOString()} ${line}\n`)
   } catch {
     /* tracing is best effort */
   }
 }
 
-export const inject = ['webServer', 'connection', 'workspaceRegistry', 'sessionPersistence', 'sessions']
+export const inject = ['webServer', 'workspaceRegistry', 'sessionPersistence', 'sessions']
 
 export function apply(ctx) {
   const state = {
@@ -60,25 +58,23 @@ export function apply(ctx) {
 }
 
 async function handle(state, req, res) {
-  const { ctx } = state
-  if (ctx.connection.requestRejection(req) !== undefined) {
-    sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'this connection is not trusted' } })
-    return
-  }
-  const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
-  const method = pathname.slice(API_PREFIX.length).replace(/^\/+/, '')
-  if (method !== 'list' && method !== 'delete' && method !== 'inspect') {
-    sendJson(res, 404, {
-      ok: false,
-      error: { code: 'unknown-method', message: method === '' ? 'name a method' : `unknown method '${method}'` },
-    })
-    return
-  }
-  if (method === 'list' ? req.method !== 'GET' && req.method !== 'POST' : req.method !== 'POST') {
-    sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: method === 'list' ? 'GET or POST only' : 'POST only' } })
-    return
-  }
+  let method = null
   try {
+    // DSH's webServer enforces its default "required" authentication policy
+    // before invoking this handler and passes the admitted peer to it.
+    const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
+    method = pathname.slice(API_PREFIX.length).replace(/^\/+/, '')
+    if (method !== 'list' && method !== 'delete' && method !== 'inspect') {
+      sendJson(res, 404, {
+        ok: false,
+        error: { code: 'unknown-method', message: method === '' ? 'name a method' : `unknown method '${method}'` },
+      })
+      return
+    }
+    if (method === 'list' ? req.method !== 'GET' && req.method !== 'POST' : req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: method === 'list' ? 'GET or POST only' : 'POST only' } })
+      return
+    }
     const payload = method === 'list' && req.method === 'GET' ? {} : await readJsonBody(req)
     const result = method === 'delete'
       ? await deleteArchivedSessions(state, payload)
@@ -88,8 +84,9 @@ async function handle(state, req, res) {
     await appendTrace(`${method} ${JSON.stringify({ in: summarizeInput(payload), out: summarizeResult(result) })}`)
     sendJson(res, 200, result)
   } catch (error) {
-    await appendTrace(`${method} failed ${JSON.stringify(toErrorInfo(error))}`)
-    sendJson(res, 200, { ok: false, error: toErrorInfo(error) })
+    const info = toErrorInfo(error)
+    await appendTrace(`${method ?? 'request'} failed ${JSON.stringify(info)}`)
+    sendJson(res, 200, { ok: false, error: info })
   }
 }
 
@@ -765,10 +762,18 @@ async function readJsonBody(req) {
 }
 
 function sendJson(res, status, value) {
+  if (res.headersSent === true || res.writableEnded === true) return
+  let body
+  try {
+    body = JSON.stringify(value)
+  } catch (error) {
+    status = 200
+    body = JSON.stringify({ ok: false, error: { code: 'serialization-error', message: toErrorInfo(error).message } })
+  }
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('cache-control', 'no-store')
-  res.end(JSON.stringify(value))
+  res.end(body)
 }
 
 async function exists(path) {
@@ -810,6 +815,7 @@ function toErrorInfo(error) {
 
 /** Pure helpers, exported so tests can exercise the logic without a live host. */
 export const internals = {
+  handle,
   encodeSegment,
   findSessionFolders,
   projectionCacheFiles,

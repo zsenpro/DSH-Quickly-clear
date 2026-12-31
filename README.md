@@ -1,24 +1,20 @@
 # DSH-Quickly-clear
 
-DeepSeek Harness 的侧边栏插件：在已归档对话的 `⋯` 菜单里加一项「删除对话」。点开后可以多选已归档对话，删除前检查内容与产物有没有关联到未归档对话，确认后批量永久删除，不刷新页面。未归档的对话不显示这个入口。
+DeepSeek Harness 的侧边栏插件：在工作区列表里批量或单条永久删除已归档对话。
 
-English: a DSH (DeepSeek Harness) plugin that adds **Delete conversation** to an archived Session's `⋯` menu. It opens a multi-select manager, checks whether the selected conversations share content or artifacts with unarchived conversations, asks for confirmation when related items exist, then permanently deletes the selection and updates the interface without a page reload. Unarchived Sessions never show the menu row.
+普通状态下，在工作区标题栏的视图菜单底部会多出红色「删除已归档」。点击后进入删除模式，列表切到「全部对话（显示已归档）」，只有已归档对话左侧出现复选框，标题栏出现「确认删除」和退出按钮。普通对话不显示复选框。已归档对话的 `⋯` 菜单里仍保留「删除对话」，点击后直接删除这一条。
+
+English: a DSH (DeepSeek Harness) plugin for deleting archived conversations from the native workspace list. Batch mode lives in the view menu and workspace header; single deletion lives in each archived Session's `⋯` menu. Unarchived Sessions never get checkboxes or the menu entry.
 
 ## 功能
 
-- **多选批量删除**：菜单入口会打开已归档对话列表，可逐条勾选或全选。
-- **删除前检查**：每次选择变化都会调用 `/inspect`，检查三类关联：
-  - 共享附件（日志中的 `sha256:` 附件引用）；
-  - 共享产物或文件（`write` / `edit` / `apply_patch` 等文件工具写入的路径，被其他对话读取或使用）；
-  - 对话谱系（父对话、fork 或会一并删除的子对话）。
-- **关联警告与确认**：发现关联时，确认页会逐条列出哪些未归档或其他归档对话还在使用这些内容；用户确认「仍然删除」后，服务端会重新检查，再执行删除。
-- **删后即时更新**：使用 `ctx.sessions.refresh()` 和 DSH 的 workspace 流更新列表，不再调用 `window.location.reload()`。
-- **残留文件清理**：
-  - 会话记录、日志、归档/置顶/工作区登记、子对话由 DSH 的 `workspaceRegistry.deleteSession()` 删除；
-  - 投影缓存行和旧的 `session_projcache/sessions/<id>.json` 由插件补删；
-  - 只被已删对话引用的附件对象、文件对象和文件别名会被删掉；仍被任何剩余对话引用的附件保留；
-  - 只有剩余会话完全没有附件引用时，才清理可再生的 `cache/attachments/request-images` 派生缓存；
-  - 工作区磁盘上的工作文件永不删除。
+- 批量删除只作用于当前归档集合。删除前重新检查选中项，未归档对话会被拒绝。
+- 单条删除不进入删除模式，不打开管理弹窗，只删除当前点击的已归档对话。
+- 删除前读取会话事件，检查共享附件、共享产物或文件、对话谱系，以及会随根对话一起删除的子对话。
+- 发现关联时先展示警告，列出仍在引用这些内容的其他对话。确认后才带 `acknowledgeRelations: true` 重试，服务端再次检查后执行删除。
+- 删除成功后通过 `ctx.sessions.refresh()` 和 workspace 快照原地更新列表，不刷新页面。
+- 残留清理覆盖会话记录、日志、归档/置顶/工作区登记、subagent 后代、投影缓存行、旧投影缓存文件，以及只被所选对话引用的附件对象、文件对象和文件别名。仍被其他对话引用的附件保留。
+- 只有剩余会话完全没有附件引用时，才清理可再生的 `cache/attachments/request-images` 派生缓存。工作区磁盘上的工作文件不删除。
 
 ## 装上
 
@@ -50,7 +46,7 @@ New-Item -ItemType Junction -Path (Join-Path $profile 'node_modules\DSH-Quickly-
 }
 ```
 
-改动 `index.js` 需要重启 DSH Host；只改 `client.js` 走 HMR。卸载时从 `bundles` 和依赖里删掉，再删掉 Junction 和 `~/.dsh/DSH-Quickly-clear.log`。
+改动 `index.js` 需要重启 DSH Host；只改 `client.js` 走 HMR。卸载时从 `bundles` 和依赖里删掉，再删 Junction 和 `~/.dsh/DSH-Quickly-clear.log`。
 
 ### 插件管理器
 
@@ -60,15 +56,23 @@ plugin_manager install_bundle target=<克隆目录>
 
 ## 用法
 
-1. 归档一个对话（`⋯` → 归档对话）。
-2. 再打开它的 `⋯` 菜单，最后多出一行「删除对话」。
-3. 对话框列出所有已归档对话，当前点击的那条默认勾选。勾选任意多条后，列表会显示已选数量和关联标记。
-4. 点「下一步：确认删除」。确认页列出即将删除的对话；如果存在关联，会用警告框逐条列出关联对象，并把按钮改成「仍然删除所选对话」。
-5. 删除完成后列表原地更新。有剩余对话时对话框留在列表中，全部删完自动关闭。
+### 批量删除
+
+1. 点击工作区标题栏的视图菜单（搜索按钮右边的滑杆图标）。
+2. 在「筛选会话」下方点击红色「删除已归档」。菜单关闭，列表切到全部对话，进入删除模式。
+3. 已归档对话左侧出现复选框，按需勾选；未归档对话没有复选框。工具栏「确认删除」在未勾选时不可用。
+4. 点击「确认删除」。有内容关联时先出现警告，可取消或点「仍然删除」；确认后重新检查并删除。
+5. 删除完成后退出删除模式、清空选择并原地更新列表。删除失败会保留删除模式并显示错误；部分失败时删除成功的条目，失败项留在列表。
+
+按 Esc、点标题栏 `×` 或切回普通状态可退出删除模式。普通状态不显示确认删除和退出按钮。
+
+### 单条删除
+
+已归档对话的 `⋯` 菜单里有红色「删除对话」。点击后直接检查并删除这一条，不进入删除模式；有关联时同样先显示警告。未归档对话不显示该菜单项。
 
 ## 端点
 
-三个端点都经过 `ctx.connection.requestRejection` 同源/可信连接校验：
+三个端点由 DSH 0.4 WebServer 的默认 `required` 认证策略保护。接口错误统一返回 JSON；客户端遇到空响应或非 JSON 响应时显示可读的 HTTP 状态。
 
 | 方法 | 路径 | body | 作用 |
 | --- | --- | --- | --- |
@@ -84,24 +88,27 @@ plugin_manager install_bundle target=<克隆目录>
 node verify.js
 ```
 
-10 项自检，全部在临时目录里跑，不连 Host、不碰真实数据：
+14 项 Node 自检在临时目录里运行，不连 Host、不碰真实数据，覆盖：
 
-- `encodeSegment` 和 `normalizePath`；
+- 分段文件名转义和路径归一化；
 - 从事件流提取附件引用、文件工具产物与读取路径；
-- 归档列表读取标题、元数据并只返回归档对话；
-- 关联检查报告共享产物、共享附件和级联子对话；
-- 有关系时未确认会拒绝删除，未归档对话会被拒绝；
+- 归档列表、关联检查、级联子对话、未确认拒绝和未归档拒绝；
 - 批量删除只清理独占附件、投影缓存和会话目录，保留共享附件与其他附件存在时的图片请求缓存；
-- 根对话级联删除时清理子对话缓存；
-- 批量中部分失败时删除成功的条目并报告失败项。
+- 根对话级联清理和部分失败报告；
+- Host 路由错误都以 JSON 返回；
+- 客户端响应解析、关联提示格式与去重。
+
+客户端控制器另用真实 Chromium DOM 夹具验证了 30 项交互：视图菜单注入、进入/退出删除模式、标题栏按钮展开、仅归档行出现复选框、确认按钮启用条件、关联警告取消与二次确认、成功后无刷新更新、单条删除和卸载清理。
 
 ## 实现备忘
 
-- 菜单行注册进 `sidebar.workspaces.session.menu.item`，cell id `quickly-clear`，`order: 500`；可见性读 `useWorkspaces(...).archivedSessionIds`，未归档的会话不渲染。
-- 对话框注册进 `shell.overlay`，cell id `quickly-clear-dialog`，`order: 940`，支持 Esc、点背景、取消；删除中禁用关闭。
-- 客户端注入 `slots`、`workspaces`、`sessions`、`locale`，不 `require` 任何 Harness Client 包；颜色只使用 `--dsw-alias-*` token 并带回退值。
-- 会话日志通过 `sessionPersistence.open(id, 'read')` 读取，附件引用从事件 JSON 的 `sha256:<64hex>` 扫描；文件产物从 `tool/call` 的 `arguments` 解析，相对路径按会话 `cwd` 解析。
-- 删除使用 DSH 当前版本的 `workspaceRegistry.deleteSession(sessionId)`，它负责停止/释放会话、删记录、日志、归档/置顶/工作区引用和 subagent 后代。
+- 批量入口是工作区标题栏视图菜单的原生 DOM 注入：克隆「仅显示已归档」菜单项，追加分隔线和「删除已归档」，再程序化点击原生「全部对话（显示已归档）」。React 重渲染后由 `MutationObserver` 重新同步。
+- 删除模式工具栏挂到工作区标题栏搜索按钮左侧；复选框只注入 `data-row-key="session:<id>"` 且在归档集合中的行首槽位。两者都从普通 DOM 状态里退出或卸载时清理。
+- 单条「删除对话」仍注册在 `sidebar.workspaces.session.menu.item`，cell id `quickly-clear`，`order: 500`，通过归档快照控制可见性。
+- 关联警告和操作结果提示注册在 `shell.overlay`，cell id `quickly-clear-dialog`，`order: 940`；支持 Esc、点背景和取消，删除中禁用关闭。普通状态不显示管理列表或删除工具栏。
+- 客户端注入 `slots`、`workspaces`、`sessions`、`locale`，不 `require` 任何 Harness Client 包；颜色使用 `--dsw-alias-*` token 并带回退值。
+- 会话日志通过 `sessionPersistence.open(id, 'read')` 读取。附件引用从事件 JSON 的 `sha256:<64hex>` 扫描；文件产物和读取从 `tool/call` 的 `arguments` 解析，相对路径按会话 `cwd` 解析。
+- 删除调用 DSH 的 `workspaceRegistry.deleteSession(sessionId)`，由它停止/释放会话、删除记录、日志、归档/置顶/工作区引用和 subagent 后代；插件补做投影缓存、独占附件和剩余空目录清理。
 
 ## License
 

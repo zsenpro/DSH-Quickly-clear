@@ -1,9 +1,9 @@
 {
   "name": "DSH-Quickly-clear",
-  "version": "1.1.0",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
-  "description": "DSH sidebar plugin: inspect and permanently delete archived conversations, with related-content warnings and cleanup of session locks, caches and exclusive attachments.",
+  "description": "DSH sidebar plugin: batch-delete archived conversations from the native workspace list, with single deletes, related-content warnings and cleanup of session caches and exclusive attachments.",
   "author": "YG",
   "license": "MIT",
   "repository": {
