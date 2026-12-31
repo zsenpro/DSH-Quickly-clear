@@ -205,6 +205,11 @@ window.__ModuleLoader__.load({
       return typeof value === 'string' ? value.replace(/\s+/g, '') : ''
     }
 
+    function shouldRestoreArchivedFilter(options, wasInMode, failures) {
+      return options?.batch === true && wasInMode === true
+        && Array.isArray(failures) && failures.length === 0
+    }
+
     function archivedIdSet(snapshot) {
       const ids = snapshot?.archivedSessionIds
       if (ids === undefined || ids === null) return new Set()
@@ -518,6 +523,7 @@ window.__ModuleLoader__.load({
       let styleElement = null
       let syncTimer = 0
       let toastTimer = 0
+      let filterRestoreTimer = 0
 
       const getState = () => state
       function emit(patch) {
@@ -613,6 +619,48 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function findArchivedFilterItem(key) {
+        const wanted = normalizeLabel(nativeLabel(key))
+        if (wanted === '') return null
+        for (const menu of document.querySelectorAll('[role="menu"]')) {
+          for (const button of menu.querySelectorAll('button[role="menuitem"]')) {
+            if (button.hasAttribute('data-qc-filter-item') || button.disabled === true) continue
+            if (normalizeLabel(button.textContent).includes(wanted)) return button
+          }
+        }
+        return null
+      }
+
+      function restoreHiddenArchivedFilter() {
+        if (!installed || disposed || filterRestoreTimer !== 0) return
+        const direct = findArchivedFilterItem('hideArchived')
+        if (direct) {
+          direct.click()
+          return
+        }
+        const header = document.querySelector('[data-sidebar-workspace-header]')
+        const filterButton = header === null ? null : findFilterButton(header)
+        if (filterButton === null || filterButton.disabled === true) return
+        filterButton.click()
+        let attempts = 0
+        const selectWhenOpen = () => {
+          filterRestoreTimer = 0
+          if (!installed || disposed) return
+          const item = findArchivedFilterItem('hideArchived')
+          if (item) {
+            item.click()
+            return
+          }
+          attempts += 1
+          if (attempts < 12) {
+            filterRestoreTimer = window.setTimeout(selectWhenOpen, 25)
+            return
+          }
+          if (filterButton.getAttribute?.('aria-expanded') === 'true') filterButton.click()
+        }
+        selectWhenOpen()
+      }
+
       async function handleDeleteSuccess(payload, options) {
         const deleted = Array.isArray(payload.deleted) ? payload.deleted : []
         const failures = Array.isArray(payload.failures) ? payload.failures : []
@@ -622,6 +670,7 @@ window.__ModuleLoader__.load({
         let selected = new Set([...state.selected].filter((id) => !deletedSet.has(id)))
         const archived = new Set([...state.archived].filter((id) => !deletedSet.has(id)))
         let mode = state.mode
+        const restoreArchivedFilter = shouldRestoreArchivedFilter(options, mode, failures)
         if (mode && failures.length === 0) {
           mode = false
           selected = new Set()
@@ -642,6 +691,7 @@ window.__ModuleLoader__.load({
         }
         if (disposed) return
         refreshArchived()
+        if (restoreArchivedFilter) restoreHiddenArchivedFilter()
         const labels = text()
         if (failures.length > 0) {
           const lines = failures.map((item) => `${item.sessionId ?? '?'}: ${item.error?.message ?? 'failed'}`)
@@ -954,8 +1004,10 @@ window.__ModuleLoader__.load({
         installed = false
         if (syncTimer !== 0) window.clearTimeout(syncTimer)
         if (toastTimer !== 0) window.clearTimeout(toastTimer)
+        if (filterRestoreTimer !== 0) window.clearTimeout(filterRestoreTimer)
         syncTimer = 0
         toastTimer = 0
+        filterRestoreTimer = 0
         observer?.disconnect()
         observer = null
         try {
@@ -994,7 +1046,7 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots', 'workspaces', 'sessions', 'locale'],
-      internals: { readApiPayload, relationRows, normalizeLabel, createController },
+      internals: { readApiPayload, relationRows, normalizeLabel, shouldRestoreArchivedFilter, createController },
       apply(ctx) {
         hostContext = ctx
         const controller = createController(ctx)

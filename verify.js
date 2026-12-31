@@ -469,9 +469,19 @@ await test('client formats conflict warnings and removes duplicate lines', async
   assert.equal(rows[4].text, 'scan|unreadable log')
 })
 
+await test('batch delete restores archived filtering only after a complete batch', async () => {
+  const plugin = await loadClientPlugin()
+  const shouldRestore = plugin.internals.shouldRestoreArchivedFilter
+  assert.equal(shouldRestore({ batch: true }, true, []), true)
+  assert.equal(shouldRestore({ batch: true }, true, [{ sessionId: 'left' }]), false)
+  assert.equal(shouldRestore({ batch: true }, false, []), false)
+  assert.equal(shouldRestore({ batch: false }, true, []), false)
+  assert.equal(shouldRestore(undefined, true, []), false)
+})
+
 await test('package version matches the confirmed UI revision', async () => {
   const manifest = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.version, '1.1.2')
+  assert.equal(manifest.version, '1.1.3')
 })
 
 console.log(`OK ${results.length} tests`)
